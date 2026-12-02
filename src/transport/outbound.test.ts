@@ -751,3 +751,113 @@ describe('OutboundRouter: 群聊出站 @ 群友', () => {
     expect(bot.sendMarkdown).toHaveBeenCalledWith(groupTarget, '你来');
   });
 });
+
+describe('OutboundRouter: 记忆整理静默回合', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const sid = { header: { id: 'sess-qq' } };
+  const reviewInput = {
+    type: 'user/message',
+    data: {
+      id: 'review-1',
+      source: { kind: 'plugin:dsh-im-qqbot:memory-review' },
+      content: [{ type: 'text', text: '回顾群聊' }],
+    },
+  };
+  const assistant = (text: string) => ({
+    type: 'assistant/message',
+    data: { turn: 1, message: { content: [{ type: 'text', text }] } },
+  });
+
+  function build(inputs?: QqInputRegistry, hooks?: {
+    muted?: boolean;
+    mark?: ReturnType<typeof vi.fn>;
+    clear?: ReturnType<typeof vi.fn>;
+    end?: ReturnType<typeof vi.fn>;
+  }) {
+    const session = createSession();
+    const bot = createBot(session);
+    const record = createRecord(c2cTarget);
+    const manager = {
+      findBySessionId: vi.fn((id: string) => (id === 'sess-qq' ? record : undefined)),
+      isMemoryReviewMuted: () => hooks?.muted === true,
+      markMemoryReviewTurn: hooks?.mark ?? vi.fn(),
+      clearMemoryReviewMute: hooks?.clear ?? vi.fn(),
+      noteTurnEnd: hooks?.end ?? vi.fn(),
+    } as unknown as SessionManager;
+    const config = createConfig();
+    const tracker = inputs === undefined ? undefined : createTurnTracker(manager, config, createLogger(), inputs);
+    const outbound = createOutboundHandler(manager, bot, config, createLogger(), undefined, undefined, tracker);
+    return { outbound, bot };
+  }
+
+  it('review 回合整轮不投递（含流式与轮末）', async () => {
+    const { outbound, bot } = build();
+
+    outbound.routeSessionEvent(sid, { type: 'turn/start', data: { turn: 1 } });
+    outbound.routeSessionEvent(sid, reviewInput);
+    outbound.routeStreamFrame('sess-qq', start('a1'));
+    outbound.routeStreamFrame('sess-qq', delta('a1', '记好了'));
+    outbound.routeSessionEvent(sid, assistant('记好了'));
+    outbound.routeSessionEvent(sid, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(bot.openStream).not.toHaveBeenCalled();
+    expect(bot.sendMarkdown).not.toHaveBeenCalled();
+  });
+
+  it('review 回合中途真人说话，恢复投递', async () => {
+    const inputs = new QqInputRegistry();
+    inputs.register('qq-1');
+    const { outbound, bot } = build(inputs);
+
+    outbound.routeSessionEvent(sid, { type: 'turn/start', data: { turn: 1 } });
+    outbound.routeSessionEvent(sid, reviewInput);
+    outbound.routeSessionEvent(sid, {
+      type: 'user/message',
+      data: { id: 'qq-1', source: { kind: 'user' }, content: [{ type: 'text', text: '在吗' }] },
+    });
+    outbound.routeStreamFrame('sess-qq', start('a1'));
+    outbound.routeStreamFrame('sess-qq', delta('a1', '在'));
+    outbound.routeSessionEvent(sid, assistant('在'));
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(bot.openStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocked 的 review 回合没有 user/message 也不投递（预置 mute）', async () => {
+    const { outbound, bot } = build(undefined, { muted: true });
+
+    outbound.routeSessionEvent(sid, { type: 'turn/start', data: { turn: 1 } });
+    outbound.routeSessionEvent(sid, { type: 'turn/end', data: { turn: 1, reason: { kind: 'blocked' } } });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(bot.sendMarkdown).not.toHaveBeenCalled();
+  });
+
+  it('review 消息进入回合时登记 turn 并撤掉预置 mute', () => {
+    const mark = vi.fn();
+    const clear = vi.fn();
+    const { outbound } = build(undefined, { mark, clear });
+
+    outbound.routeSessionEvent(sid, { type: 'turn/start', data: { turn: 2 } });
+    outbound.routeSessionEvent(sid, reviewInput);
+
+    expect(mark).toHaveBeenCalledWith('sess-qq', 2);
+    expect(clear).toHaveBeenCalledWith('sess-qq');
+  });
+
+  it('review 回合的 turn/end 回填 completed 与错误码', () => {
+    const end = vi.fn();
+    const { outbound } = build(undefined, { end });
+
+    outbound.routeSessionEvent(sid, { type: 'turn/start', data: { turn: 2 } });
+    outbound.routeSessionEvent(sid, {
+      type: 'turn/end',
+      data: { turn: 2, reason: { kind: 'error', error: { code: 'E_BROKEN', message: 'boom' } } },
+    });
+
+    expect(end).toHaveBeenCalledWith('sess-qq', 2, { completed: false, code: 'E_BROKEN' });
+  });
+});

@@ -10,6 +10,7 @@
  */
 import type { ExternalTurnDelivery } from '../config.ts';
 import type { Logger, ReplyTarget } from '../types.ts';
+import { MEMORY_REVIEW_SOURCE } from '../memory/review.ts';
 import type { QqInputRegistry } from './qq-input-origin.ts';
 import {
   classifyTurnInput,
@@ -36,6 +37,11 @@ export interface DeliveryTargetResolver {
 export interface TurnTrackerManagerLike {
   findBySessionId: (sessionId: string) => { replyTarget: ReplyTarget } | undefined;
   deliveryAddress?: (sessionId: string) => ReplyTarget | undefined;
+  /** 记忆整理回合的会话级 mute：在 user/message 之前就生效，兜住 blocked/提前失败。 */
+  isMemoryReviewMuted?: (sessionId: string) => boolean;
+  clearMemoryReviewMute?: (sessionId: string) => void;
+  /** review 消息进入回合时登记 turn 号，供 turn/end 判断成败。 */
+  markMemoryReviewTurn?: (sessionId: string, turn: number) => void;
 }
 
 export interface TurnTrackerOptions {
@@ -97,7 +103,20 @@ export class TurnTracker implements DeliveryTargetResolver {
     if (qqOwned && messageId !== undefined) tracked.inputs.add(messageId);
 
     const before = deliveryMode(tracked.state);
-    noteTurnInput(tracked.state, classifyTurnInput(source, qqOwned));
+    const origin = classifyTurnInput(source, qqOwned);
+    noteTurnInput(tracked.state, origin);
+    if (source?.kind === MEMORY_REVIEW_SOURCE) {
+      tracked.state.silent = true;
+      // 登记 turn 号：review 失败/blocked 时 manager 需要按 turn 判断成败
+      this.manager.markMemoryReviewTurn?.(sessionId, tracked.state.turn);
+      // 进入回合后由回合级 silent 接管，撤掉预置 mute
+      this.manager.clearMemoryReviewMute?.(sessionId);
+    }
+    // 真人有输入时让位——不能把用户消息吞掉
+    if (origin === 'qq') {
+      tracked.state.silent = false;
+      this.manager.clearMemoryReviewMute?.(sessionId);
+    }
     if (before === 'proactive' || deliveryMode(tracked.state) !== 'proactive') return;
 
     const plan = this.planFor(sessionId);
@@ -135,9 +154,13 @@ export class TurnTracker implements DeliveryTargetResolver {
    * - 主动回合 → 只保留地址并打 forceProactive；external 回合按策略可能不投递。
    */
   public planFor(sessionId: string): DeliveryPlan | undefined {
+    // 预置 mute 优先于一切：review 回合即使还没收到 user/message（blocked/提前失败），也不投递
+    if (this.manager.isMemoryReviewMuted?.(sessionId) === true) return undefined;
     const base = this.addressOf(sessionId);
     if (base === undefined) return undefined;
     const tracked = this.turns.get(sessionId);
+    // 静默回合：整轮不往 QQ 发任何东西（含流式、工具结果、轮末错误提示）
+    if (tracked !== undefined && tracked.state.silent && tracked.state.origin !== 'qq') return undefined;
     if (tracked === undefined || deliveryMode(tracked.state) === 'passive') {
       return { target: base, proactive: false };
     }

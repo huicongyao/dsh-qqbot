@@ -31,6 +31,7 @@ import { setupMiddlewares } from './middleware-setup.ts';
 import { startMediaCleanup } from '../media/media-cleaner.ts';
 import { ensureVisionInputModal, registerDescribeImageTool } from '../media/vision-tool.ts';
 import { registerSendFileTool, type MediaSenderLike } from '../media/send-file-tool.ts';
+import { registerMemoryTool } from '../memory/tool.ts';
 import { DeliverablesDeliverer } from '../transport/deliverables.ts';
 import { GroupMemberDirectory, sanitizeAtMentions } from '../features/at-mention.ts';
 
@@ -56,6 +57,7 @@ export async function bootstrapGateway(
   logger: Logger,
 ): Promise<void> {
   const manager = new SessionManager(ctx, agents, config, logger);
+  manager.startMemoryReview();
 
   manager.accountAccess = new AccountAccessService(config, logger);
   registerPluginRpc(ctx, ACCOUNT_RPC_ENDPOINT, createAccountRpcHandler(manager.accountAccess, () => describeCommands({manager, config, logger})));
@@ -206,6 +208,9 @@ export async function bootstrapGateway(
 
   // ── 附件发送工具注册（qqbot_send_file，发送器见上方 mediaSender） ──
   registerSendFileTool(ctx, mediaSender, manager, config, logger, turnTracker);
+
+  // ── 群记忆工具（memory：按群分区的长期事实，跨会话存活） ──
+  registerMemoryTool(ctx, logger);
 
   // ── 生命周期 ──
   (ctx as unknown as { effect(fn: () => (() => Promise<void>) | void, name?: string): void })

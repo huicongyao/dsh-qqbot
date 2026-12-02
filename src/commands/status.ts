@@ -12,7 +12,9 @@ export function statusCommand({ manager }: CommandDeps): CategorizedCommand {
     scope: 'all',
     description: '查看当前会话状态',
     handler: (cmdCtx) => {
-      const { scope, peerId } = getScopePeer(cmdCtx);
+      const scopePeer = getScopePeer(cmdCtx);
+      if (scopePeer === undefined) return '这个群的消息缺少群标识，请稍后再试';
+      const { scope, peerId } = scopePeer;
       const status = manager.getStatus(scope, peerId);
       if (!status.active) return '当前无活跃会话';
       const modelInfo = status.model ? `${status.provider}/${status.model}` : '宿主默认';

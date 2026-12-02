@@ -12,6 +12,7 @@ import type { QQScope } from './scope.ts';
 import { RULES_SECTION_NAME, RULES_ORDER, rulesText } from './rules.ts';
 import { PERSONA_SECTION_NAME, PERSONA_ORDER, selectPersonaText } from './persona.ts';
 import { EXTRA_SECTION_NAME, EXTRA_ORDER, selectExtraPrompt } from './extra.ts';
+import { MEMORY_ORDER, MEMORY_SECTION_NAME } from './memory.ts';
 import { TURN_META_CONTEXT_NAME, TURN_META_ORDER } from './turn-meta.ts';
 
 /** Frozen facts from the exact QQ input claimed for the current native turn. */
@@ -27,6 +28,10 @@ export interface QQPromptEntry {
   personaCard(): string;
   /** 补充提示词（群/私分字段）。 */
   extraPrompts(): { group?: string; direct?: string };
+  /** 本群长期记忆（可空；空文本的 section 会被丢弃）。 */
+  memory?(): string;
+  /** 记忆是否启用：关闭时不写「先 memory search」那条规则。 */
+  memoryEnabled?(): boolean;
   /** Read only the current turn's verified input; queued and previous turns return nothing. */
   turnContext?(): QQTurnContext | undefined;
 }
@@ -42,9 +47,20 @@ export function installQQPrompt(agentCtx: Context, entry: QQPromptEntry): QQProm
   if (service === undefined) throw new Error('当前宿主缺少 systemPrompt 服务，无法注入 QQ prompt');
 
   const disposers: Array<() => void> = [];
-  disposers.push(service.section({ name: RULES_SECTION_NAME, order: RULES_ORDER, text: () => rulesText(entry.scope) }));
+  disposers.push(service.section({
+    name: RULES_SECTION_NAME,
+    order: RULES_ORDER,
+    text: () => rulesText(entry.scope, entry.memoryEnabled?.() ?? true),
+  }));
   disposers.push(service.section({ name: PERSONA_SECTION_NAME, order: PERSONA_ORDER, text: () => selectPersonaText(entry.personaCard(), entry.scope) }));
   disposers.push(service.section({ name: EXTRA_SECTION_NAME, order: EXTRA_ORDER, text: () => selectExtraPrompt(entry.extraPrompts(), entry.scope) }));
+  // 群记忆：每轮惰性读，空串不占位置（宿主会丢弃空 section）。
+  disposers.push(service.section({
+    name: MEMORY_SECTION_NAME,
+    order: MEMORY_ORDER,
+    interpolate: false,
+    text: () => entry.memory?.() ?? '',
+  }));
   // The Host claims its inbox before assembly, but appends user/message only after
   // assembly. Resolve the durable claim instead of observing the previous input.
   // interpolate: false 防止用户文本中的 {{...}} 被插值；旧版类型无此字段，push 处断言桥接。

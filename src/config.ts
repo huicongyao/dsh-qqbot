@@ -68,6 +68,38 @@ export interface ProactiveDeliveryConfig {
   externalTurns: ExternalTurnDelivery;
 }
 
+/** 群记忆：按群分区的长期事实，跨会话存活 */
+export interface MemoryConfig {
+  /** 是否启用群记忆（关闭后不注入、工具也不可用） */
+  enabled: boolean;
+  /** 每轮注入的字符预算（约 0.6 token/中文字） */
+  injectMaxChars: number;
+  /** 群档案单文件上限 */
+  profileMaxChars: number;
+  /** 单个人物卡上限 */
+  personMaxChars: number;
+  /** 单条记忆最多多少字 */
+  entryMaxChars: number;
+  /** 每轮最多注入几个人的人物卡 */
+  injectPeople: number;
+  /** 出现「记住/我叫/约定」这类信号时，是否给模型一次保守提示 */
+  hintEnabled: boolean;
+  /** 低频记忆整理（内部静默回合，不向 QQ 发消息） */
+  review: MemoryReviewConfig;
+}
+
+export interface MemoryReviewConfig {
+  enabled: boolean;
+  /** 两次整理最少间隔（小时） */
+  intervalHours: number;
+  /** 每天在这个本地小时触发（0-23） */
+  atHour: number;
+  /** 在 atHour 的第几分钟触发（0-59） */
+  atMinute: number;
+  /** 间隔内少于这么多条群消息就跳过 */
+  minMessages: number;
+}
+
 export interface ImQQBotConfig {
   /** QQ Bot AppID */
   appId: string;
@@ -120,6 +152,8 @@ export interface ImQQBotConfig {
   sendFile: SendFileConfig;
   /** 主动推送策略 */
   proactiveDelivery: ProactiveDeliveryConfig;
+  /** 群记忆 */
+  memory: MemoryConfig;
 }
 
 /** 访问控制子 Schema（独立导出：config 路由的服务端校验复用） */
@@ -224,4 +258,46 @@ export const ConfigSchema: Schema<ImQQBotConfig> = Schema.object({
   }).default({
     externalTurns: 'c2c',
   }).description('主动推送策略（定时任务等服务回合始终推送）'),
+  memory: Schema.object({
+    enabled: Schema.boolean().default(true).description('是否启用群记忆（按群分区的长期事实）'),
+    injectMaxChars: Schema.number().min(400).default(2200).description('每轮注入的字符预算'),
+    profileMaxChars: Schema.number().min(200).default(1000).description('群档案单文件上限（字符）'),
+    personMaxChars: Schema.number().min(100).default(300).description('单个人物卡上限（字符）'),
+    entryMaxChars: Schema.number().min(50).default(200).description('单条记忆最多多少字'),
+    injectPeople: Schema.number().min(0).default(6).description('每轮最多注入几个人的卡'),
+    hintEnabled: Schema.boolean().default(true).description('出现「记住/我叫/约定」时给一次保守提示'),
+    review: Schema.object({
+      enabled: Schema.boolean().default(true)
+        .description('定时回顾群聊并补记忆；内部静默回合，不向 QQ 发消息'),
+      intervalHours: Schema.number().min(1).max(720).default(24)
+        .description('两次记忆整理最少间隔（小时）'),
+      atHour: Schema.number().min(0).max(23).default(2)
+        .description('每天在这个本地小时触发（0-23）'),
+      atMinute: Schema.number().min(0).max(59).default(5)
+        .description('在 atHour 的第几分钟触发（0-59）'),
+      minMessages: Schema.number().min(0).default(20)
+        .description('间隔内少于这么多条群消息就跳过'),
+    }).default({
+      enabled: true,
+      intervalHours: 24,
+      atHour: 2,
+      atMinute: 5,
+      minMessages: 20,
+    }).description('低频记忆整理'),
+  }).default({
+    enabled: true,
+    injectMaxChars: 2200,
+    profileMaxChars: 1000,
+    personMaxChars: 300,
+    entryMaxChars: 200,
+    injectPeople: 6,
+    hintEnabled: true,
+    review: {
+      enabled: true,
+      intervalHours: 24,
+      atHour: 2,
+      atMinute: 5,
+      minMessages: 20,
+    },
+  }).description('群记忆'),
 });

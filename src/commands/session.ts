@@ -18,7 +18,9 @@ export function newCommand({ manager }: CommandDeps): CategorizedCommand {
     scope: 'all',
     description: '开始新会话（清空上下文）',
     handler: (cmdCtx) => {
-      const { scope, peerId } = getScopePeer(cmdCtx);
+      const scopePeer = getScopePeer(cmdCtx);
+      if (scopePeer === undefined) return '这个群的消息缺少群标识，请稍后再试';
+      const { scope, peerId } = scopePeer;
       void manager.remove(scope, peerId);
       return '已开启新会话 ✓';
     },
@@ -38,7 +40,9 @@ export function unarchiveCommand({ manager }: CommandDeps): CategorizedCommand {
     scope: 'all',
     description: '取消归档当前会话（归档后消息不会被处理）',
     handler: async (cmdCtx) => {
-      const { scope, peerId } = getScopePeer(cmdCtx);
+      const scopePeer = getScopePeer(cmdCtx);
+      if (scopePeer === undefined) return '这个群的消息缺少群标识，请稍后再试';
+      const { scope, peerId } = scopePeer;
       const outcome = await manager.unarchive(scope, peerId);
 
       switch (outcome) {
@@ -63,7 +67,9 @@ export function compactCommand({ manager }: CommandDeps): CategorizedCommand {
     scope: 'all',
     description: '压缩会话历史（摘要替换旧记录，保留上下文）',
     handler: async (cmdCtx) => {
-      const { scope, peerId } = getScopePeer(cmdCtx);
+      const scopePeer = getScopePeer(cmdCtx);
+      if (scopePeer === undefined) return '这个群的消息缺少群标识，请稍后再试';
+      const { scope, peerId } = scopePeer;
       const msg = cmdCtx.message;
       const outcome = await manager.compact(scope, peerId, {
         senderId: msg.senderId,

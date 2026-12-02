@@ -13,7 +13,9 @@ export function presetCommand({ manager, config }: CommandDeps): CategorizedComm
     scope: 'all',
     description: '查看或切换 agent preset（用法: /preset [id]）',
     handler: async (cmdCtx) => {
-      const { scope, peerId } = getScopePeer(cmdCtx);
+      const scopePeer = getScopePeer(cmdCtx);
+      if (scopePeer === undefined) return '这个群的消息缺少群标识，请稍后再试';
+      const { scope, peerId } = scopePeer;
       const args = (cmdCtx.command?.raw ?? '').trim();
 
       // 无参数：列出可用 preset + 当前

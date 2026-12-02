@@ -26,10 +26,12 @@ export interface TurnDeliveryState {
   /** null：还没有读者输入。qq 压过 external。 */
   origin: 'qq' | 'external' | null;
   sawInternal: boolean;
+  /** 内部维护回合（记忆整理）：不向 QQ 投递；真人有输入时清除。 */
+  silent: boolean;
 }
 
 export function createTurnState(turn: number): TurnDeliveryState {
-  return { turn, origin: null, sawInternal: false };
+  return { turn, origin: null, sawInternal: false, silent: false };
 }
 
 /**

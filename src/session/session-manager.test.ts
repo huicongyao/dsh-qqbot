@@ -518,7 +518,7 @@ describe('QQ prompt 注册生命周期（per-agent 安装 / 释放 / live 复用
 
     await manager.getOrCreate('c2c', PEER, PEER, REPLY);
     expect(created).toHaveLength(1);
-    expect([...created[0].sections.keys()].sort()).toEqual(['qqbot:extra', 'qqbot:persona', 'qqbot:rules']);
+    expect([...created[0].sections.keys()].sort()).toEqual(['qqbot:extra', 'qqbot:memory', 'qqbot:persona', 'qqbot:rules']);
     expect([...created[0].contexts.keys()].sort()).toEqual(['qqbot:background', 'qqbot:turn-meta']);
 
     await manager.remove('c2c', PEER);
@@ -561,7 +561,7 @@ describe('QQ prompt 注册生命周期（per-agent 安装 / 释放 / live 复用
     expect(record.agent).toBe(agent);
     expect(registry.create).toHaveBeenCalledTimes(1); // 未重建 agent，纯复用
     // 关键回归：prompt 必须重新注册，而不是因"已安装"标记被跳过
-    expect(created[0].sections.size).toBe(3);
+    expect(created[0].sections.size).toBe(4);
     expect(created[0].contexts.size).toBe(2);
   });
 
@@ -828,5 +828,64 @@ describe('getOrCreate — 写句柄占用（SessionAlreadyOwnedError）', () => 
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('memory review turn outcome', () => {
+  type Waiter = { resolve: (o: { completed: boolean; code?: string }) => void; timer: ReturnType<typeof setTimeout> };
+
+  function internals(manager: InstanceType<typeof SessionManager>) {
+    return manager as unknown as {
+      memoryReviewMuted: Set<string>;
+      reviewWaiters: Map<string, Waiter>;
+      reviewExpectedTurn: Map<string, number>;
+    };
+  }
+
+  function waiter(): { resolve: ReturnType<typeof vi.fn>; timer: ReturnType<typeof setTimeout> } {
+    const timer = setTimeout(() => {}, 60_000);
+    timer.unref?.();
+    return { resolve: vi.fn(), timer };
+  }
+
+  it('blocked 且没有 user/message 时，靠 mute 立即认领，不等到超时', () => {
+    const manager = createManager(createRegistry(async () => { throw new Error('unused'); }).registry);
+    const state = internals(manager);
+    const w = waiter();
+    state.memoryReviewMuted.add('sess-1');
+    state.reviewWaiters.set('sess-1', w);
+
+    manager.noteTurnEnd('sess-1', 7, { completed: false, code: 'TURN_BLOCKED' });
+
+    expect(w.resolve).toHaveBeenCalledWith({ completed: false, code: 'TURN_BLOCKED' });
+    expect(state.reviewWaiters.has('sess-1')).toBe(false);
+    clearTimeout(w.timer);
+  });
+
+  it('completed 的 internal 回合不被当成 review，只撤掉 mute', () => {
+    const manager = createManager(createRegistry(async () => { throw new Error('unused'); }).registry);
+    const state = internals(manager);
+    const w = waiter();
+    state.memoryReviewMuted.add('sess-1');
+    state.reviewWaiters.set('sess-1', w);
+
+    manager.noteTurnEnd('sess-1', 7, { completed: true });
+
+    expect(w.resolve).not.toHaveBeenCalled();
+    expect(state.memoryReviewMuted.has('sess-1')).toBe(false);
+    clearTimeout(w.timer);
+  });
+
+  it('turn 号对不上时不 resolve', () => {
+    const manager = createManager(createRegistry(async () => { throw new Error('unused'); }).registry);
+    const state = internals(manager);
+    const w = waiter();
+    state.reviewExpectedTurn.set('sess-1', 5);
+    state.reviewWaiters.set('sess-1', w);
+
+    manager.noteTurnEnd('sess-1', 4, { completed: true });
+
+    expect(w.resolve).not.toHaveBeenCalled();
+    clearTimeout(w.timer);
   });
 });

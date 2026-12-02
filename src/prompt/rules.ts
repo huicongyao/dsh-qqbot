@@ -18,7 +18,17 @@ export const GROUP_AT_RULES_TEXT = [
   '也可以写 [[at:群名片]]；尾号撞车、重名或认不出的人会被丢掉，那就改用群名片。',
 ].join('\n');
 
-/** 按会话类型生成规则段：群聊多一段 @ 写法，私聊不需要。 */
-export function rulesText(scope: QQScope): string {
-  return scope === 'group' ? `${RULES_TEXT}\n\n${GROUP_AT_RULES_TEXT}` : RULES_TEXT;
+/**
+ * 记忆使用规则：一行行为约束，比工具描述更容易被遵守。
+ * 只加在群聊——群记忆是按群分区的，私聊没有。
+ */
+export const MEMORY_RULES_TEXT = '想不起来的事先 memory search，别瞎编；有人问「上次/之前」，先查再答。记忆只属于这个群，不要读别的群的目录。';
+
+/**
+ * 按会话类型生成规则段：群聊多 @ 写法与记忆规则，私聊不需要。
+ * memoryEnabled=false 时不写记忆规则——否则模型会被要求用一个不可用的工具。
+ */
+export function rulesText(scope: QQScope, memoryEnabled = true): string {
+  const base = scope === 'group' ? `${RULES_TEXT}\n\n${GROUP_AT_RULES_TEXT}` : RULES_TEXT;
+  return scope === 'group' && memoryEnabled ? `${base}\n\n${MEMORY_RULES_TEXT}` : base;
 }

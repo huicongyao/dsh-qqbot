@@ -62,7 +62,7 @@ describe('buildAgentBody：群聊插话（没人 @）', () => {
     textEntry('m2', 'u2', '火锅吧', '李四'),
   ];
 
-  it('被 @ 时照旧带历史，不加插话提示', () => {
+  it('被 @ 时带历史，当前消息带 (@you)，不额外加提示', () => {
     const body = buildAgentBody('[张三 (u1)] 在吗 (@you)', history, true, true, false, undefined, NOW);
     expect(body).toContain('[Chat history begins]');
     expect(body).toContain('今天吃什么');
@@ -70,19 +70,18 @@ describe('buildAgentBody：群聊插话（没人 @）', () => {
     expect(body).not.toContain('没人叫你');
   });
 
-  it('插话时也带历史，并说明没人 @ 她', () => {
+  it('插话时带历史，当前消息不带 (@you)', () => {
     const body = buildAgentBody('[李四 (u2)] 火锅吧', history, true, false, true, undefined, NOW);
     expect(body).toContain('[Chat history begins]');
+    expect(body).toContain('[Current message]');
     expect(body).toContain('火锅吧');
-    expect(body).toContain('没人叫你');
     expect(body).not.toContain('(@you)');
+    expect(body).not.toContain('没人叫你');
   });
 
-  it('插话但没历史时，只给提示不拼历史块', () => {
+  it('插话但没历史时，body 就是当前消息本身', () => {
     const body = buildAgentBody('[李四 (u2)] 在干嘛', undefined, true, false, true, undefined, NOW);
-    expect(body).not.toContain('[Chat history begins]');
-    expect(body).toContain('没人叫你');
-    expect(body.endsWith('[李四 (u2)] 在干嘛')).toBe(true);
+    expect(body).toBe('[李四 (u2)] 在干嘛');
   });
 
   it('普通群消息（没人 @ 也不插话）不拼历史', () => {

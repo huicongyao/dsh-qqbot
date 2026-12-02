@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GROUP_AT_RULES_TEXT, RULES_TEXT, rulesText } from './rules.ts';
+import { GROUP_AT_RULES_TEXT, MEMORY_RULES_TEXT, RULES_TEXT, rulesText } from './rules.ts';
 import { parsePersonaSections, selectPersonaText, roleSectionReport } from './persona.ts';
 import { selectExtraPrompt, EXTRA_MAX_CHARS } from './extra.ts';
 import { relTime, clockOf, turnMetaText } from './turn-meta.ts';
@@ -16,10 +16,15 @@ describe('prompt rules', () => {
 
   it('群聊多一段 @ 写法，私聊不加', () => {
     expect(GROUP_AT_RULES_TEXT).toContain('[[at:030E]]');
-    expect(rulesText('group')).toBe(`${RULES_TEXT}\n\n${GROUP_AT_RULES_TEXT}`);
+    expect(rulesText('group')).toBe(`${RULES_TEXT}\n\n${GROUP_AT_RULES_TEXT}\n\n${MEMORY_RULES_TEXT}`);
     expect(rulesText('group')).toContain('最多 3 个');
     expect(rulesText('c2c')).toBe(RULES_TEXT);
     expect(rulesText('c2c')).not.toContain('[[at:');
+  });
+
+  it('memory 关闭时不给群聊加记忆规则', () => {
+    expect(rulesText('group', false)).not.toContain('memory search');
+    expect(rulesText('group', true)).toContain('memory search');
   });
 
   it('插件只写机制，判断（该不该 @）留给人设', () => {

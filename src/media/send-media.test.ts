@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { isPathAllowed, isWithinRoot, resolveAgentCwd } from './send-media.ts';
@@ -22,6 +22,27 @@ const config = (restrictPaths: boolean, extraRoots: string[] = []) =>
   ({ restrictPaths, extraRoots }) as Parameters<typeof isPathAllowed>[1];
 
 describe('isWithinRoot / isPathAllowed（#94-4：符号链接绕过防护）', () => {
+  it('restrictPaths=false 时仍然拒绝记忆目录', () => {
+    const cwd = tempDir();
+    const dir = join(cwd, 'memory', 'groups', 'abc');
+    mkdirSync(dir, { recursive: true });
+    const memoryFile = join(dir, 'PROFILE.md');
+    writeFileSync(memoryFile, 'x');
+    expect(isPathAllowed(memoryFile, config(false), cwd)).toBe(false);
+  });
+
+  it('记忆目录即使在 cwd 内也拒绝外发', () => {
+    const cwd = tempDir();
+    const dir = join(cwd, 'memory', 'groups', 'abc');
+    mkdirSync(dir, { recursive: true });
+    const memoryFile = join(dir, 'PROFILE.md');
+    writeFileSync(memoryFile, 'x');
+    expect(isPathAllowed(memoryFile, config(true), cwd)).toBe(false);
+    const normal = join(cwd, 'note.txt');
+    writeFileSync(normal, 'x');
+    expect(isPathAllowed(normal, config(true), cwd)).toBe(true);
+  });
+
   it('普通文件在 root 内 → 放行', () => {
     const root = tempDir();
     const file = join(root, 'a.txt');

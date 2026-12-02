@@ -17,9 +17,15 @@ import { installQQPrompt, type QQPromptHandle } from '../prompt/install.ts';
 import { legacyDerivedSessionId, mintSessionId } from './session-id.ts';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { Context } from '@deepseek-ai/cordis';
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHostAdapter, type HostAdapter } from '../host/adapter.ts';
 import { mkdirSync } from 'node:fs';
 import { resolveAgentCwd } from '../shared/dirs.ts';
+import { bindMemory, type MemoryBinding } from '../memory/bindings.ts';
+import { GroupMemoryStore, groupKeyOf, memoryRoot } from '../memory/store.ts';
+import { MemoryInjector } from '../memory/inject.ts';
+import { HintGate, matchHintSignal } from '../memory/hint.ts';
+import { MemoryReviewer, MEMORY_REVIEW_SOURCE, type ReviewGroup } from '../memory/review.ts';
 import type { ChatScope, Logger, ReplyTarget } from '../types.ts';
 import type { ImQQBotConfig } from '../config.ts';
 import { ModelResolver } from '../model/model-resolver.ts';
@@ -61,6 +67,15 @@ const DISPOSAL_WAIT_MAX_MS = 5_000;
 /** 同一会话同一种失败提示的最短间隔：连续失败只提示一次，避免刷屏。 */
 const FAILURE_NOTICE_REPEAT_MS = 15_000;
 
+/** 记忆整理回合的等待上限；超时按失败处理，交给调度器退避重试。 */
+const MEMORY_REVIEW_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** 记忆整理回合的终态（由 outbound 的 turn/end 回填）。 */
+interface ReviewTurnOutcome {
+  completed: boolean;
+  code?: string;
+}
+
 /** ManualCompactionError 各 code 的友好提示 */
 const COMPACTION_ERROR_HINTS: Record<string, string> = {
   busy: '压缩服务忙，请稍后重试',
@@ -90,6 +105,11 @@ export function latestCompletedPrefixBoundary(events: readonly unknown[]): numbe
     if (next.seq !== undefined) boundary = next.seq;
   }
   return boundary;
+}
+
+/** 记忆文件总条数；用来判断一次整理「看了没写」还是真写了。 */
+function countStoreLines(store: GroupMemoryStore): number {
+  return store.list().reduce((sum, file) => sum + file.lines, 0);
 }
 
 export class SessionManager {
@@ -140,6 +160,7 @@ export class SessionManager {
     this.host = createHostAdapter(ctx, logger);
     this.logger.info(`host adapter capabilities: ${this.host.capabilities.join(', ')}`);
     this.modelResolver = new ModelResolver(ctx, config, logger);
+    this.reviewer = new MemoryReviewer(this, config, logger);
 
     this.evictor = new IdleEvictor(
       this.sessions,
@@ -147,6 +168,7 @@ export class SessionManager {
       (key, record) => {
         this.logger.info(`evicting idle session: key=${key}`);
         this.sessions.delete(key);
+        this.memoryByKey.delete(key);
         this.releasePrompt(record.agent);
         record.agent.cancel({ kind: 'user' });
         // 下一次消息仍会落回这条会话，登记释放过程让 getOrCreate 等它结束
@@ -199,22 +221,245 @@ export class SessionManager {
   /** 已装 prompt 的 agent → 句柄。释放时须同步 delete：live 复用的 agent 要能重装，否则 prompt 永久丢失。 */
   private readonly promptHandles = new WeakMap<DshAgent, QQPromptHandle>();
 
+  /** 每个群的记忆绑定（sessionKey → store/injector）。会话是长期复用的，这里也就每群一条。 */
+  private readonly memoryByKey = new Map<string, MemoryBinding>();
+  private readonly hintGate = new HintGate();
+  /**
+   * 记忆整理要用的群清单与待整理计数。
+   *
+   * 不用 memoryByKey 代替：空闲回收会删掉绑定，凌晨整理时大概率没有 live session；
+   * 这里只记地址，整理时再 getOrCreate 把会话拉起来。
+   */
+  private readonly reviewGroups = new Map<string, { scope: ChatScope; peerId: string; dir: string; sinceReview: number }>();
+  private readonly reviewer: MemoryReviewer;
+  /**
+   * review 回合的会话级 mute：followup 前置位，planFor 第一优先级检查。
+   * 这样 blocked/提前失败（没有 user/message）也不会把归档/异常提示发到群里。
+   */
+  private readonly memoryReviewMuted = new Set<string>();
+  /** review 回合的 turn/end 等待者（按 sessionId）。 */
+  private readonly reviewWaiters = new Map<string, { resolve: (outcome: ReviewTurnOutcome) => void; timer: ReturnType<typeof setTimeout> }>();
+  /** review 消息真正进入的 turn 号；turn/end 只认这个号，避免被前一个用户回合误触发。 */
+  private readonly reviewExpectedTurn = new Map<string, number>();
+
   /**
    * 在 agent.ctx 上安装 QQ prompt（幂等、fail-soft）：失败仅 warn，不打断会话建立。
    * TODO(split-2): personaCard / turnContext 由 inbound 接线，当前恒空。
    */
-  private attachPrompt(agent: DshAgent, scope: ChatScope): void {
+  private attachPrompt(agent: DshAgent, scope: ChatScope, peerId: string): void {
     if (this.promptHandles.has(agent)) return;
     if (!agent.ctx.get?.('systemPrompt')) return;
+    const memory = this.ensureMemory(agent, scope, peerId);
     try {
       this.promptHandles.set(agent, installQQPrompt(agent.ctx, {
         scope,
         personaCard: () => '',
         extraPrompts: () => ({ group: this.config.groupPrompt, direct: this.config.directPrompt }),
+        memoryEnabled: () => this.config.memory?.enabled === true,
+        ...(memory === undefined ? {} : { memory: () => memory.injector.text() }),
       }));
     } catch (err) {
       this.logger.warn(`qq prompt install failed (session keeps working without it): ${errorText(err)}`);
     }
+  }
+
+  /**
+   * 每个群一个记忆绑定（store + injector），按 sessionKey 复用。
+   *
+   * 绑定必须同时挂到 WeakMap（工具靠它认作用域）：tools.register 是全局的，
+   * execute 只拿得到 exec.agent，用会话表反查会漏掉桌面续聊和 fork 子会话。
+   */
+  private ensureMemory(agent: DshAgent, scope: ChatScope, peerId: string): MemoryBinding | undefined {
+    const config = this.config.memory;
+    if (config?.enabled !== true || scope !== 'group') return undefined;
+    const key = this.sessionKey(scope, peerId);
+    const existing = this.memoryByKey.get(key);
+    if (existing !== undefined) {
+      bindMemory(agent, existing);
+      this.trackReviewGroup(key, scope, peerId, existing.store.dir);
+      return existing;
+    }
+    const store = new GroupMemoryStore({
+      root: memoryRoot(resolveAgentCwd(this.config.cwd)),
+      groupKey: groupKeyOf(peerId),
+      limits: {
+        profileMaxChars: config.profileMaxChars,
+        personMaxChars: config.personMaxChars,
+        entryMaxChars: config.entryMaxChars,
+      },
+    });
+    const injector = new MemoryInjector(store, {
+      maxChars: config.injectMaxChars,
+      maxPeople: config.injectPeople,
+      logger: this.logger,
+    });
+    const binding: MemoryBinding = { store, injector };
+    this.memoryByKey.set(key, binding);
+    bindMemory(agent, binding);
+    this.trackReviewGroup(key, scope, peerId, binding.store.dir);
+    return binding;
+  }
+
+  /**
+   * 群消息命中「记住 / 我叫 / 约定」这类信号时，给下一轮一次保守提示。
+   * 每群每小时最多两次，宁可漏也不刷屏。
+   */
+  noteMemoryHint(scope: ChatScope, peerId: string, text: string): void {
+    // 每条群消息都计入「待整理」，和 hint 是否触发无关
+    if (scope === 'group') {
+      const group = this.reviewGroups.get(this.sessionKey(scope, peerId));
+      if (group !== undefined) group.sinceReview += 1;
+    }
+    const config = this.config.memory;
+    if (config?.enabled !== true || config.hintEnabled !== true || scope !== 'group') return;
+    const signal = matchHintSignal(text);
+    if (signal === undefined) return;
+    const binding = this.memoryByKey.get(this.sessionKey(scope, peerId));
+    if (binding === undefined) return;
+    if (!this.hintGate.allow(groupKeyOf(peerId))) return;
+    binding.injector.setHint(signal.text);
+  }
+
+  /** 启动低频记忆整理（bootstrap 调用；测试不启动定时器）。 */
+  startMemoryReview(): void {
+    this.reviewer.start(this.ctx);
+  }
+
+  /** 记忆整理器的群清单（ReviewHost 实现）。 */
+  listReviewGroups(): ReviewGroup[] {
+    return [...this.reviewGroups.entries()].map(([key, group]) => ({
+      key,
+      scope: group.scope,
+      peerId: group.peerId,
+      dir: group.dir,
+      sinceReview: group.sinceReview,
+    }));
+  }
+
+  resetReviewActivity(key: string): void {
+    const group = this.reviewGroups.get(key);
+    if (group !== undefined) group.sinceReview = 0;
+  }
+
+  isMemoryReviewMuted(sessionId: string): boolean {
+    return this.memoryReviewMuted.has(sessionId);
+  }
+
+  clearMemoryReviewMute(sessionId: string): void {
+    this.memoryReviewMuted.delete(sessionId);
+  }
+
+  /** review 消息进入回合时由 TurnTracker 调用，登记 turn 号。 */
+  markMemoryReviewTurn(sessionId: string, turn: number): void {
+    this.reviewExpectedTurn.set(sessionId, turn);
+  }
+
+  /** outbound 收到 turn/end 时回填；只认 review 自己那一轮。 */
+  noteTurnEnd(sessionId: string, turn: number | undefined, outcome: ReviewTurnOutcome): void {
+    const expected = this.reviewExpectedTurn.get(sessionId);
+    if (expected !== undefined) {
+      if (turn !== expected) return;
+    } else {
+      // 没有 user/message 就结束的 review 回合（blocked/提前失败）匹配不到 turn：
+      // 靠 mute 认领。只认非 completed，避免把并发的 internal 正常回合当成 review。
+      if (this.memoryReviewMuted.has(sessionId) !== true) return;
+      if (outcome.completed) {
+        // 不是 review 回合；撤掉 mute，别让它继续静默后续出站
+        this.memoryReviewMuted.delete(sessionId);
+        return;
+      }
+    }
+    const waiter = this.reviewWaiters.get(sessionId);
+    this.reviewExpectedTurn.delete(sessionId);
+    if (waiter === undefined) return;
+    this.reviewWaiters.delete(sessionId);
+    clearTimeout(waiter.timer);
+    waiter.resolve(outcome);
+  }
+
+  /**
+   * 跑一次记忆整理：给会话发一条内部消息，让 agent 自己回顾、读写记忆。
+   * 本回合由 turn-tracker 标成 silent，不向 QQ 投递。
+   * @throws 非 completed（error/blocked/aborted/超时）时抛出，让调度器走失败退避
+   * @returns store 新增条数，用于区分「看了但没写」和「写了」
+   */
+  async runMemoryReview(group: ReviewGroup, prompt: string): Promise<number> {
+    const existing = this.sessions.get(group.key);
+    if (existing === undefined && this.modelResolver.getSessionId(group.key) === undefined) {
+      // 没有存量会话：不在凌晨给一个从没说过话的群新建 agent
+      return 0;
+    }
+    // live 但已归档：followup 会被宿主 pre-step 拒绝，直接跳过，别制造 blocked 回合
+    if (existing !== undefined && this.host.isSessionArchived(existing.sessionId)) {
+      this.logger.info(`im-qqbot: memory review skipped (archived): key=${group.key}`);
+      return 0;
+    }
+    const record = existing ?? await this.getOrCreate(
+      group.scope,
+      group.peerId,
+      '',
+      { scope: group.scope, targetId: group.peerId },
+    ).catch((err: unknown) => {
+      // 归档会话不给整理：按「已处理」返回，避免每小时重试刷日志
+      if (err instanceof SessionArchivedError) {
+        this.logger.info(`im-qqbot: memory review skipped (archived): key=${group.key}`);
+        return undefined;
+      }
+      throw err;
+    });
+    if (record === undefined) return 0;
+    const binding = this.memoryByKey.get(group.key);
+    if (binding === undefined) return 0;
+    // 忙时不能插：mute 会先压住正在跑的用户回合；交给调度器退避重试
+    if (record.agent.status !== 'idle') {
+      throw new Error('memory review postponed: agent busy');
+    }
+
+    const before = countStoreLines(binding.store);
+    const message = createUserMessage({
+      content: [{ type: 'text' as const, text: prompt }],
+      source: { kind: MEMORY_REVIEW_SOURCE },
+    });
+
+    // 预置 mute：followup 到 user/message 之间、以及 blocked/提前失败，都不投递
+    this.memoryReviewMuted.add(record.sessionId);
+    // 防 idle evictor 在 review 中途 cancel（evictor 只看 lastActivity）
+    record.lastActivity = Date.now();
+
+    const outcome = new Promise<ReviewTurnOutcome>((resolve) => {
+      const timer = setTimeout(() => {
+        this.reviewWaiters.delete(record.sessionId);
+        this.reviewExpectedTurn.delete(record.sessionId);
+        resolve({ completed: false, code: 'REVIEW_TIMEOUT' });
+      }, MEMORY_REVIEW_TIMEOUT_MS);
+      timer.unref?.();
+      this.reviewWaiters.set(record.sessionId, { resolve, timer });
+    });
+
+    try {
+      record.agent.followup(message);
+      const result = await outcome;
+      if (!result.completed) {
+        // 归档/阻止：跳过，不重试（否则每小时刷一次）
+        if (result.code === 'TURN_BLOCKED') return 0;
+        throw new Error(`memory review turn failed: ${result.code ?? 'unknown'}`);
+      }
+      return Math.max(0, countStoreLines(binding.store) - before);
+    } finally {
+      this.memoryReviewMuted.delete(record.sessionId);
+      const waiter = this.reviewWaiters.get(record.sessionId);
+      if (waiter !== undefined) {
+        clearTimeout(waiter.timer);
+        this.reviewWaiters.delete(record.sessionId);
+      }
+      this.reviewExpectedTurn.delete(record.sessionId);
+    }
+  }
+
+  private trackReviewGroup(key: string, scope: ChatScope, peerId: string, dir: string): void {
+    const known = this.reviewGroups.get(key);
+    if (known === undefined) this.reviewGroups.set(key, { scope, peerId, dir, sinceReview: 0 });
+    else known.dir = dir;
   }
 
   /** 释放 prompt 注册项；须在 handle.dispose() 之前（agent 销毁后 ctx 可能失效）。 */
@@ -360,6 +605,7 @@ export class SessionManager {
     if (boundary === undefined) {
       this.logger.warn(`fork unavailable (no completed turn), fallback to dispose: key=${key}`);
       this.sessions.delete(key);
+      this.memoryByKey.delete(key);
       this.releasePrompt(record.agent);
       record.agent.cancel({ kind: 'user' });
       await this.releaseHandle(key, record.handle);
@@ -370,6 +616,7 @@ export class SessionManager {
     if (seed === undefined) {
       this.logger.warn(`fork seed unavailable (old host), fallback to dispose: key=${key}`);
       this.sessions.delete(key);
+      this.memoryByKey.delete(key);
       this.releasePrompt(record.agent);
       record.agent.cancel({ kind: 'user' });
       await this.releaseHandle(key, record.handle);
@@ -399,7 +646,7 @@ export class SessionManager {
     const oldHandle = record.handle;
     const oldAgent = record.agent;
     record.sessionId = childId;
-    this.attachPrompt(created.agent, record.scope);
+    this.attachPrompt(created.agent, record.scope, record.peerId);
     record.agent = created.agent;
     record.handle = created;
     record.agentPreset = composed.agentPreset;
@@ -662,7 +909,7 @@ export class SessionManager {
       agentPreset,
     };
 
-    this.attachPrompt(agent, scope);
+    this.attachPrompt(agent, scope, peerId);
     this.sessions.set(key, record);
 
     // 挂载到对应工作区（侧边栏可见性）；fail-soft、异步执行，不阻塞消息处理。
@@ -866,6 +1113,7 @@ export class SessionManager {
 
     if (!record) return;
     this.sessions.delete(key);
+    this.memoryByKey.delete(key);
     this.releasePrompt(record.agent);
     record.agent.cancel({ kind: 'user' });
     // 不登记释放：prefs 已指向新会话，下一条消息不会再碰这条旧句柄

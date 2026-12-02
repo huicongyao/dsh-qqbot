@@ -124,6 +124,12 @@ class OutboundRouter {
 
     const plan = this.tracker.planFor(sessionId);
     if (event.type === 'turn/end') {
+      // 记忆整理按 turn/end 的终态判断成败：error/blocked/aborted 不能被当成「看了没写」
+      const failure = extractTurnError(event.reason);
+      this.manager.noteTurnEnd?.(sessionId, eventTurn(raw.data), {
+        completed: event.reason.kind === 'completed',
+        ...(failure === undefined ? {} : { code: failure.code }),
+      });
       this.tracker.end(sessionId);
       this.finishTurn(sessionId, event, plan);
       return;

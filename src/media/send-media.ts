@@ -74,6 +74,9 @@ export function isWithinRoot(filePath: string, root: string): boolean {
 
 /** 路径白名单校验：restrictPaths 关闭时放行任意路径，否则限定 media + cwd + extraRoots */
 export function isPathAllowed(filePath: string, config: SendFileConfig, cwd: string): boolean {
+  // 记忆目录无条件 deny：跨群隔离不能被「关掉路径白名单」顺手关掉。
+  // 这条必须在 restrictPaths 的早返回之前。
+  if (isWithinRoot(filePath, resolve(cwd, 'memory'))) return false;
   if (!config.restrictPaths) return true;
   const roots = [MEDIA_ROOT, cwd, ...config.extraRoots];
   return roots.some((root) => isWithinRoot(filePath, root));

@@ -130,7 +130,13 @@ export async function handleInbound(
   const { bot } = ctx;
 
   const scope: ChatScope = msg.kind === 'group' ? 'group' : 'c2c';
-  const peerId = scope === 'group' ? (msg.groupOpenid ?? msg.senderId) : msg.senderId;
+  // 群消息缺 group_openid 时绝不能拿 senderId 顶替：那会造出一个假群分区，
+  // 历史、成员目录、记忆全落到发送者身上，造成跨群串数据。宁可丢这一条。
+  if (scope === 'group' && (msg.groupOpenid === undefined || msg.groupOpenid === '')) {
+    logger.warn('group message without groupOpenid — dropped (would create a fake group key)');
+    return;
+  }
+  const peerId = scope === 'group' ? (msg.groupOpenid as string) : msg.senderId;
 
   const replyTarget: ReplyTarget = {
     scope,
@@ -187,6 +193,12 @@ export async function handleInbound(
       logger.error(`fallback reply failed: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`);
     }
     return;
+  }
+
+  // 群记忆提示：命中「记住 / 我叫 / 约定」这类信号时，给下一轮一次保守提示。
+  // 放在 getOrCreate 之后——记忆绑定是在会话建立时装上的。
+  if (scope === 'group') {
+    manager.noteMemoryHint(scope, peerId, msg.content ?? '');
   }
 
   // ── 构建 UserMessage → followup ──
@@ -472,12 +484,11 @@ export function renderMediaLine(
 }
 
 /**
- * 插话提示：这条没人 @ 她，是她自己凑上去的，接不接由她自己判断。
- */
-const IMPLICIT_INTERJECT_HINT = '[没人叫你，你自己凑过去接的话。]';
-
-/**
  * Layer 5: 最终 agentBody 拼合
+ *
+ * 插话不额外加提示语：被 @ 的当前消息带 `(@you)`，插话的不带，
+ * 这个标记就是「有没有被叫」的区分。再写一句元信息只会让模型
+ * 去解释自己为什么开口。
  */
 export function buildAgentBody(
   base: string,
@@ -488,9 +499,9 @@ export function buildAgentBody(
   normalizeText?: (text: string) => string,
   now: number = Date.now(),
 ): string {
-  // 插话时也带上群里的上下文：没人 @ 她，但她在接群里的话
+  // 插话时也带上群里的上下文：她在接群里的话
   if (!isGroup || !(wasMentioned || implicit) || !history || history.length === 0) {
-    return implicit ? `${IMPLICIT_INTERJECT_HINT}\n${base}` : base;
+    return base;
   }
 
   const historyLines = history.map(entry => {
@@ -505,7 +516,6 @@ export function buildAgentBody(
     ...historyLines,
     '',
     '[Chat history ends]',
-    ...(implicit ? [IMPLICIT_INTERJECT_HINT] : []),
     '[Current message]',
     base,
   ].join('\n');
